@@ -1,0 +1,99 @@
+name: Build OpenSpeedy-GPU (optimized)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, main]
+    paths:
+      - ".github/workflows/build-optimized.yml"
+      - "ci/**"
+      - "optimized/**"
+      - "src-bridge/**"
+      - "src-tauri/**"
+      - "src/**"
+      - "package.json"
+      - "package-lock.json"
+      - "index.html"
+      - "vite.config.ts"
+      - "tsconfig.json"
+      - "tsconfig.node.json"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust (stable + i686 target for bridge32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+
+      # windows-latest already provides MSVC (VS2022), CMake and WebView2.
+      - name: Show toolchain versions
+        shell: pwsh
+        run: |
+          node --version
+          npm --version
+          rustc --version
+          cargo --version
+          cmake --version
+
+      - name: Apply seqlock optimization patch
+        shell: pwsh
+        run: |
+          Copy-Item "optimized/src-bridge/speedpatch/seq_clock.h" "src-bridge/speedpatch/seq_clock.h" -Force
+          Copy-Item "ci/speedpatch.cpp" "src-bridge/speedpatch/speedpatch.cpp" -Force
+          Write-Host "Patched files:"
+          Get-Item "src-bridge/speedpatch/seq_clock.h", "src-bridge/speedpatch/speedpatch.cpp" | Select-Object FullName, Length
+
+      - name: Run seq_clock unit test (MSVC)
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64"
+          cl /nologo /std:c++17 /O2 /EHsc /I optimized/src-bridge/speedpatch optimized/tests/seq_clock_test.cpp /Fe:seq_clock_test.exe
+          .\seq_clock_test.exe
+
+      - name: Install frontend dependencies
+        shell: pwsh
+        run: npm ci
+
+      # src-tauri/build.rs builds speedpatch32/64.dll (CMake, Win32+x64)
+      # and bridge32/64.exe (cargo x86_64 + i686), then copies them to
+      # src-tauri/binaries/ for Tauri resources.
+      - name: Build Tauri app (no installer bundle)
+        shell: pwsh
+        run: npm run tauri -- build --no-bundle
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist-portable | Out-Null
+          Copy-Item "src-tauri/target/release/openspeedy.exe" "dist-portable/" -Force
+          Copy-Item "src-tauri/binaries/bridge32.exe" "dist-portable/" -Force
+          Copy-Item "src-tauri/binaries/bridge64.exe" "dist-portable/" -Force
+          Copy-Item "src-tauri/binaries/speedpatch32.dll" "dist-portable/" -Force
+          Copy-Item "src-tauri/binaries/speedpatch64.dll" "dist-portable/" -Force
+          Copy-Item "LICENSE" "dist-portable/" -Force
+          Get-ChildItem dist-portable
+          Compress-Archive -Path "dist-portable/*" -DestinationPath "OpenSpeedy-GPU-portable.zip" -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenSpeedy-GPU-portable
+          path: OpenSpeedy-GPU-portable.zip
+          if-no-files-found: error
