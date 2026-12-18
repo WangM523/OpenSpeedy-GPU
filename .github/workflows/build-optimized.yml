@@ -19,7 +19,7 @@ on:
       - "tsconfig.node.json"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-windows:
@@ -97,3 +97,13 @@ jobs:
           name: OpenSpeedy-GPU-portable
           path: OpenSpeedy-GPU-portable.zip
           if-no-files-found: error
+
+      - name: Publish release
+        if: github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v3.5.1-gpu-opt
+          name: OpenSpeedy-GPU v3.5.1 优化版
+          body: |
+            基于 game1024/OpenSpeedy v3.5.1，seqlock 无锁时钟优化热路径；GPU 不能加速时间 Hook，GPU 占用监控未接线。解压运行 openspeedy.exe。联机游戏可能触发反作弊。
+          files: OpenSpeedy-GPU-portable.zip
