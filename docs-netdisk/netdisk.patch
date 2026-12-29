@@ -1,0 +1,1129 @@
+# OpenSpeedy netdisk patch (2026-12-29, work order D-20261229-03)
+# Unified diff for review. Apply by overwriting files at the same paths
+# (package layout = repository layout), or: git apply netdisk.patch
+# Baseline: ~/workspace/openspeedy-gpu/ci/speedpatch.cpp and
+#           ~/workspace/openspeedy-gpu/repo/ (upstream checkout) counterparts.
+# Modified files (5): ci/speedpatch.cpp, src-bridge/speedpatch/speedpatch.h,
+#   src-bridge/src/main.rs, src-tauri/src/bridge_client.rs, src-tauri/src/lib.rs
+# New files (7, shown as /dev/null diffs): .github/workflows/build-optimized.yml,
+#   src-bridge/speedpatch/netdisk_logic.h, optimized/tests/netdisk_logic_test.cpp,
+#   presets/netdisk-presets.json, tools/gpu_monitor_cli.cpp,
+#   tools/网盘预设与渐进升倍率.ps1, tools/真实速度监测.ps1
+# Not in this patch: 使用说明.md / 构建说明.md (package docs, shipped in the zip).
+# Note: 构建说明.md refers to this file as openspeedy-netdisk.patch;
+#       in the final zip it is named netdisk.patch.
+#
+--- a/ci/speedpatch.cpp
++++ b/ci/speedpatch.cpp
+@@ -23,12 +23,21 @@
+  * Each clock hook samples the real clock once and reads SpeedFactor()
+  * once; rebasing on factor change keeps the same continuity semantics.
+  * GetMessageTime keeps its original path unchanged.
++ *
++ * Netdisk patch 2026-12-29: per-category hook selectivity via a shared
++ * hook mask (netdisk_logic.h). Default mask = ALL (legacy behaviour).
++ * Download preset 0x0D scales Sleep/timers/monotonic clocks only, so
++ * WaitFor* network timeouts and the wall clock stay real. Also fixes:
++ * Sleep/SleepEx(INFINITE) passthrough, 1 ms floor instead of Sleep(0)
++ * busy-spin, SetWaitableTimer absolute deadlines no longer divided and
++ * its period now scaled, SP_SetSpeed rejects non-finite/non-positive.
+  */
+ #include <windows.h>
+ #include <winternl.h>
+ #include "Minhook.h"
+ #include "speedpatch.h"
+ #include "seq_clock.h"
++#include "netdisk_logic.h"
+ #include <atomic>
+ #include <mmsystem.h>
+ #include <shared_mutex>
+@@ -36,6 +45,7 @@
+ #pragma data_seg("shared")
+ static std::atomic<double> factor = 1.0;
+ static std::atomic<unsigned> hookFailures = 0;
++static std::atomic<unsigned> hookMask = openspeedy::netdisk::kHookAll;
+ #pragma data_seg()
+ #pragma comment(linker, "/section:shared,RWS")
+ 
+@@ -46,7 +56,17 @@
+ 
+ SPEEDPATCH_API void SP_SetSpeed(double factor_)
+ {
+-    factor.store(factor_);
++    factor.store(openspeedy::netdisk::clamp_factor(factor_, factor.load()));
++}
++
++SPEEDPATCH_API void SP_SetHookMask(unsigned mask)
++{
++    hookMask.store(mask & openspeedy::netdisk::kHookAll);
++}
++
++SPEEDPATCH_API unsigned SP_GetHookMask()
++{
++    return hookMask.load();
+ }
+ 
+ SPEEDPATCH_API double SP_GetSpeed()
+@@ -171,65 +191,70 @@
+     }
+ }
+ 
++// Effective factor for one hook category (netdisk_logic.h). Masked-out
++// categories run at exactly 1.0 = real time for that API.
++static double SpeedFactorFor(unsigned bit)
++{
++    return openspeedy::netdisk::effective_factor(
++        SP_IsEnabled() != FALSE, hookMask.load(), bit, factor.load());
++}
++
+ typedef VOID (WINAPI* SLEEP) (DWORD);
+ static SLEEP Real_Sleep = NULL;
+ VOID WINAPI Hook_Sleep(DWORD dwMilliseconds)
+ {
+-    Real_Sleep(dwMilliseconds / SpeedFactor());
++    Real_Sleep(openspeedy::netdisk::scaled_ms(
++        dwMilliseconds, SpeedFactorFor(openspeedy::netdisk::kHookSleep)));
+ }
+ 
+ typedef DWORD (WINAPI* SLEEPEX) (DWORD, BOOL);
+ static SLEEPEX Real_SleepEx = NULL;
+ DWORD WINAPI Hook_SleepEx(DWORD dwMilliseconds, BOOL bAlertable)
+ {
+-    return Real_SleepEx(dwMilliseconds / SpeedFactor(), bAlertable);
++    return Real_SleepEx(openspeedy::netdisk::scaled_ms(
++        dwMilliseconds, SpeedFactorFor(openspeedy::netdisk::kHookSleep)), bAlertable);
+ }
+ 
+ typedef DWORD (WINAPI* WAITFORSINGLEOBJECT) (HANDLE, DWORD);
+ static WAITFORSINGLEOBJECT Real_WaitForSingleObject = NULL;
+ DWORD WINAPI Hook_WaitForSingleObject(HANDLE hHandle, DWORD dwMilliseconds)
+ {
+-    if (dwMilliseconds == 0 || dwMilliseconds == INFINITE) {
+-        return Real_WaitForSingleObject(hHandle, dwMilliseconds);
+-    }
+-    return Real_WaitForSingleObject(hHandle, (DWORD)(dwMilliseconds / SpeedFactor()));
++    return Real_WaitForSingleObject(hHandle, openspeedy::netdisk::scaled_ms(
++        dwMilliseconds, SpeedFactorFor(openspeedy::netdisk::kHookWait)));
+ }
+ 
+ typedef DWORD (WINAPI* WAITFORSINGLEOBJECTEX) (HANDLE, DWORD, BOOL);
+ static WAITFORSINGLEOBJECTEX Real_WaitForSingleObjectEx = NULL;
+ DWORD WINAPI Hook_WaitForSingleObjectEx(HANDLE hHandle, DWORD dwMilliseconds, BOOL bAlertable)
+ {
+-    if (dwMilliseconds == 0 || dwMilliseconds == INFINITE) {
+-        return Real_WaitForSingleObjectEx(hHandle, dwMilliseconds, bAlertable);
+-    }
+-    return Real_WaitForSingleObjectEx(hHandle, (DWORD)(dwMilliseconds / SpeedFactor()), bAlertable);
++    return Real_WaitForSingleObjectEx(hHandle, openspeedy::netdisk::scaled_ms(
++        dwMilliseconds, SpeedFactorFor(openspeedy::netdisk::kHookWait)), bAlertable);
+ }
+ 
+ typedef DWORD (WINAPI* WAITFORMULTIPLEOBJECTS) (DWORD, const HANDLE*, BOOL, DWORD);
+ static WAITFORMULTIPLEOBJECTS Real_WaitForMultipleObjects = NULL;
+ DWORD WINAPI Hook_WaitForMultipleObjects(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll, DWORD dwMilliseconds)
+ {
+-    if (dwMilliseconds == 0 || dwMilliseconds == INFINITE) {
+-        return Real_WaitForMultipleObjects(nCount, lpHandles, bWaitAll, dwMilliseconds);
+-    }
+-    return Real_WaitForMultipleObjects(nCount, lpHandles, bWaitAll, (DWORD)(dwMilliseconds / SpeedFactor()));
++    return Real_WaitForMultipleObjects(nCount, lpHandles, bWaitAll,
++        openspeedy::netdisk::scaled_ms(
++            dwMilliseconds, SpeedFactorFor(openspeedy::netdisk::kHookWait)));
+ }
+ 
+ typedef DWORD (WINAPI* WAITFORMULTIPLEOBJECTSEX) (DWORD, const HANDLE*, BOOL, DWORD, BOOL);
+ static WAITFORMULTIPLEOBJECTSEX Real_WaitForMultipleObjectsEx = NULL;
+ DWORD WINAPI Hook_WaitForMultipleObjectsEx(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll, DWORD dwMilliseconds, BOOL bAlertable)
+ {
+-    if (dwMilliseconds == 0 || dwMilliseconds == INFINITE) {
+-        return Real_WaitForMultipleObjectsEx(nCount, lpHandles, bWaitAll, dwMilliseconds, bAlertable);
+-    }
+-    return Real_WaitForMultipleObjectsEx(nCount, lpHandles, bWaitAll, (DWORD)(dwMilliseconds / SpeedFactor()), bAlertable);
++    return Real_WaitForMultipleObjectsEx(nCount, lpHandles, bWaitAll,
++        openspeedy::netdisk::scaled_ms(
++            dwMilliseconds, SpeedFactorFor(openspeedy::netdisk::kHookWait)), bAlertable);
+ }
+ 
+ typedef UINT_PTR (WINAPI* SETTIMER) (HWND, UINT_PTR, UINT, TIMERPROC);
+ static SETTIMER Real_SetTimer = NULL;
+ UINT_PTR WINAPI Hook_SetTimer(HWND hWnd, UINT_PTR nIDEvent, UINT uElapse, TIMERPROC lpTimerFunc)
+ {
+-    return Real_SetTimer(hWnd, nIDEvent, uElapse / SpeedFactor(), lpTimerFunc);
++    return Real_SetTimer(hWnd, nIDEvent, openspeedy::netdisk::scaled_ms(
++        uElapse, SpeedFactorFor(openspeedy::netdisk::kHookTimer)), lpTimerFunc);
+ }
+ 
+ static openspeedy::SeqClock<DWORD> clock_TimeGetTime;
+@@ -238,7 +263,7 @@
+ DWORD WINAPI Hook_TimeGetTime(VOID)
+ {
+     DWORD now = Real_TimeGetTime();
+-    double f = SpeedFactor();
++    double f = SpeedFactorFor(openspeedy::netdisk::kHookMono);
+     return clock_TimeGetTime.map(now, f, [] { return Real_TimeGetTime(); });
+ }
+ 
+@@ -246,7 +271,9 @@
+ static TIMESETEVENT Real_TimeSetEvent = NULL;
+ MMRESULT WINAPI Hook_TimeSetEvent(UINT uDelay, UINT uResolution, LPTIMECALLBACK lpTimeProc, DWORD_PTR dwUser, UINT fuEvent)
+ {
+-    return Real_TimeSetEvent(uDelay / SpeedFactor(), uResolution, lpTimeProc, dwUser, fuEvent);
++    return Real_TimeSetEvent(openspeedy::netdisk::scaled_ms(
++        uDelay, SpeedFactorFor(openspeedy::netdisk::kHookTimer)),
++        uResolution, lpTimeProc, dwUser, fuEvent);
+ }
+ 
+ /* GetMessageTime: original path, unchanged. */
+@@ -259,9 +286,9 @@
+ static GETMESSAGETIME Real_GetMessageTime = NULL;
+ LONG WINAPI Hook_GetMessageTime(VOID)
+ {
+-    if (pre_factor != SpeedFactor())
++    if (pre_factor != SpeedFactorFor(openspeedy::netdisk::kHookMsg))
+     {
+-        pre_factor = SpeedFactor();
++        pre_factor = SpeedFactorFor(openspeedy::netdisk::kHookMsg);
+         shouldUpdateGetMessageTime = true;
+     }
+     bool expected = true;
+@@ -273,7 +300,7 @@
+     LONG now = Real_GetMessageTime();
+     lastReal_GetMessageTime.store(now);
+     LONG baseReal = baseReal_GetMessageTime.load();
+-    DWORD delta = SpeedFactor() * (now - baseReal);
++    DWORD delta = (DWORD)(SpeedFactorFor(openspeedy::netdisk::kHookMsg) * (now - baseReal));
+     LONG baseHook = baseHook_GetMessageTime.load();
+     lastHook_GetMessageTime.store(baseHook + delta);
+     return baseHook + delta;
+@@ -285,7 +312,7 @@
+ DWORD WINAPI Hook_GetTickCount(VOID)
+ {
+     DWORD now = Real_GetTickCount();
+-    double f = SpeedFactor();
++    double f = SpeedFactorFor(openspeedy::netdisk::kHookMono);
+     return clock_GetTickCount.map(now, f, [] { return Real_GetTickCount(); });
+ }
+ 
+@@ -295,7 +322,7 @@
+ ULONGLONG WINAPI Hook_GetTickCount64(VOID)
+ {
+     ULONGLONG now = Real_GetTickCount64();
+-    double f = SpeedFactor();
++    double f = SpeedFactorFor(openspeedy::netdisk::kHookMono);
+     return clock_GetTickCount64.map(now, f, [] { return Real_GetTickCount64(); });
+ }
+ 
+@@ -310,7 +337,7 @@
+     }
+     LARGE_INTEGER now;
+     BOOL rtncode = Real_QueryPerformanceCounter(&now);
+-    double f = SpeedFactor();
++    double f = SpeedFactorFor(openspeedy::netdisk::kHookMono);
+     lpPerformanceCount->QuadPart = clock_QueryPerformanceCounter.map(
+         now.QuadPart, f, [] {
+             LARGE_INTEGER n;
+@@ -332,7 +359,7 @@
+     FILETIME ftNow = { 0 };
+     Real_GetSystemTimeAsFileTime(&ftNow);
+     ULARGE_INTEGER ulNow = { ftNow.dwLowDateTime, ftNow.dwHighDateTime };
+-    double f = SpeedFactor();
++    double f = SpeedFactorFor(openspeedy::netdisk::kHookWall);
+     ULARGE_INTEGER ulRtn = { 0 };
+     ulRtn.QuadPart = clock_GetSystemTimeAsFileTime.map(ulNow.QuadPart, f, [] {
+         FILETIME now = { 0 };
+@@ -355,7 +382,7 @@
+     FILETIME ftNow = { 0 };
+     Real_GetSystemTimePreciseAsFileTime(&ftNow);
+     ULARGE_INTEGER ulNow = { ftNow.dwLowDateTime, ftNow.dwHighDateTime };
+-    double f = SpeedFactor();
++    double f = SpeedFactorFor(openspeedy::netdisk::kHookWall);
+     ULARGE_INTEGER ulRtn = { 0 };
+     ulRtn.QuadPart = clock_GetSystemTimePreciseAsFileTime.map(ulNow.QuadPart, f, [] {
+         FILETIME now = { 0 };
+@@ -374,9 +401,12 @@
+     {
+         return FALSE;
+     }
++    double f = SpeedFactorFor(openspeedy::netdisk::kHookTimer);
+     LARGE_INTEGER dueTime = {0};
+-    dueTime.QuadPart = lpDueTime->QuadPart / SpeedFactor();
+-    return Real_SetWaitableTimer(hTimer, &dueTime, lPeriod, pfnCompletionRoutine, lpArgToCompletionRoutine, fResume);
++    dueTime.QuadPart = openspeedy::netdisk::scaled_waitable_due(lpDueTime->QuadPart, f);
++    LONG period = lPeriod > 0
++        ? (LONG)openspeedy::netdisk::scaled_ms((DWORD)lPeriod, f) : lPeriod;
++    return Real_SetWaitableTimer(hTimer, &dueTime, period, pfnCompletionRoutine, lpArgToCompletionRoutine, fResume);
+ }
+ 
+ typedef BOOL (WINAPI* SETWAITABLETIMEREX) (HANDLE, const LARGE_INTEGER*, LONG, PTIMERAPCROUTINE, LPVOID, PREASON_CONTEXT, ULONG);
+@@ -387,9 +417,12 @@
+     {
+         return FALSE;
+     }
++    double f = SpeedFactorFor(openspeedy::netdisk::kHookTimer);
+     LARGE_INTEGER dueTime = {0};
+-    dueTime.QuadPart = lpDueTime->QuadPart / SpeedFactor();
+-    return Real_SetWaitableTimerEx(hTimer, &dueTime, lPeriod, pfnCompletionRoutine, lpArgToCompletionRoutine, WakeContext, TolerableDelay);
++    dueTime.QuadPart = openspeedy::netdisk::scaled_waitable_due(lpDueTime->QuadPart, f);
++    LONG period = lPeriod > 0
++        ? (LONG)openspeedy::netdisk::scaled_ms((DWORD)lPeriod, f) : lPeriod;
++    return Real_SetWaitableTimerEx(hTimer, &dueTime, period, pfnCompletionRoutine, lpArgToCompletionRoutine, WakeContext, TolerableDelay);
+ }
+ 
+ static void ReportHookFailure(const char* stage, MH_STATUS status)
+--- a/src-bridge/speedpatch/speedpatch.h
++++ b/src-bridge/speedpatch/speedpatch.h
+@@ -42,6 +42,17 @@
+ // process mapping the DLL, so the bridge can read out failures recorded by the
+ // copy injected into a game.
+ SPEEDPATCH_API unsigned SP_GetHookFailures();
++// Hook-category selectivity (netdisk patch 2026-12-29). Bitmask of
++// openspeedy::netdisk::kHook* (netdisk_logic.h): SLEEP=0x01 WAIT=0x02
++// TIMER=0x04 MONO=0x08 WALL=0x10 MSG=0x20. Default 0x3F = legacy
++// scale-everything. Download-client preset = 0x0D (SLEEP|TIMER|MONO):
++// wait timeouts and the wall clock stay at real speed. The mask lives in
++// the DLL shared section, so it is global across injected processes of
++// the same bitness, exactly like SP_SetSpeed. Changing the mask does not
++// rewind a virtual clock that already raced ahead; restart the target
++// process for a clean clock.
++SPEEDPATCH_API void SP_SetHookMask(unsigned mask);
++SPEEDPATCH_API unsigned SP_GetHookMask();
+ }
+ 
+ #endif // SPEEDPATCH_H
+--- a/src-bridge/src/main.rs
++++ b/src-bridge/src/main.rs
+@@ -3,6 +3,8 @@
+ //! Receives text commands from the main OpenSpeedy process:
+ //!   INJECT <pid>  EJECT <pid>  ENABLE <pid>  DISABLE <pid>
+ //!   ISENABLED <pid>  SETSPEED <factor>  GETSPEED  SHUTDOWN
++//!   SETHOOKMASK <mask>  GETHOOKMASK  (netdisk patch: hook selectivity,
++//!   decimal or 0x-prefixed; 13 = download preset, 63 = legacy all)
+ //!
+ //!   STATUS <pid>  — check injection + enabled status
+ //!
+@@ -363,6 +365,30 @@
+     }
+ }
+ 
++fn do_set_hook_mask(mask: u32) -> Result<(), String> {
++    let dll_wide = to_wide(OWN_SPEEDPATCH);
++    unsafe {
++        let h = LoadLibraryW(PCWSTR::from_raw(dll_wide.as_ptr()))
++            .map_err(|e| format!("LoadLibraryW: {e:?}"))?;
++        let set_mask: Option<unsafe extern "C" fn(u32)> =
++            std::mem::transmute(GetProcAddress(h, s!("SP_SetHookMask")));
++        // Old DLL without the netdisk patch: say so instead of faking OK.
++        set_mask.ok_or("SP_SetHookMask not in DLL (old speedpatch build)")?(mask);
++    }
++    Ok(())
++}
++
++fn do_get_hook_mask() -> Result<u32, String> {
++    let dll_wide = to_wide(OWN_SPEEDPATCH);
++    unsafe {
++        let h = LoadLibraryW(PCWSTR::from_raw(dll_wide.as_ptr()))
++            .map_err(|e| format!("LoadLibraryW: {e:?}"))?;
++        let get_mask: Option<unsafe extern "C" fn() -> u32> =
++            std::mem::transmute(GetProcAddress(h, s!("SP_GetHookMask")));
++        Ok(get_mask.ok_or("SP_GetHookMask not in DLL (old speedpatch build)")?())
++    }
++}
++
+ fn do_get_speed() -> f64 {
+     let dll_wide = to_wide(OWN_SPEEDPATCH);
+     unsafe {
+@@ -412,6 +438,23 @@
+             let s = do_get_speed();
+             format!("OK {s:.6}")
+         }
++        "SETHOOKMASK" => {
++            let raw = parts.next().unwrap_or("");
++            let mask = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
++                .map(|h| u32::from_str_radix(h, 16))
++                .unwrap_or_else(|| raw.parse::<u32>());
++            match mask {
++                Ok(m) => match do_set_hook_mask(m) {
++                    Ok(()) => "OK".into(),
++                    Err(e) => format!("ERROR {e}"),
++                },
++                Err(_) => "ERROR bad mask".into(),
++            }
++        }
++        "GETHOOKMASK" => match do_get_hook_mask() {
++            Ok(m) => format!("OK {m}"),
++            Err(e) => format!("ERROR {e}"),
++        },
+         "STATUS" => "OK".into(),
+         "SHUTDOWN" => "OK shutting down".into(),
+         _ => "ERROR unknown command".into(),
+--- a/src-tauri/src/bridge_client.rs
++++ b/src-tauri/src/bridge_client.rs
+@@ -146,6 +146,22 @@
+     pipe_command(PIPE_32, &format!("SETSPEED {factor}")).map(|r| r.starts_with("OK")).unwrap_or(false)
+ }
+ 
++/// Set hook-category mask via bridge64 (netdisk patch; 13 = download
++/// preset SLEEP|TIMER|MONO, 63 = legacy all). 32/64-bit DLLs keep
++/// separate shared sections, so send to every bridge like set_speed.
++pub fn bridge64_set_hook_mask(mask: u32) -> bool {
++    pipe_command(PIPE_64, &format!("SETHOOKMASK {mask}")).map(|r| r.starts_with("OK")).unwrap_or(false)
++}
++pub fn bridge32_set_hook_mask(mask: u32) -> bool {
++    pipe_command(PIPE_32, &format!("SETHOOKMASK {mask}")).map(|r| r.starts_with("OK")).unwrap_or(false)
++}
++pub fn bridgearm64_set_hook_mask(mask: u32) -> bool {
++    pipe_command(PIPE_ARM64, &format!("SETHOOKMASK {mask}")).map(|r| r.starts_with("OK")).unwrap_or(false)
++}
++pub fn bridge64_get_hook_mask() -> Option<u32> {
++    pipe_command(PIPE_64, "GETHOOKMASK").and_then(|r| r.strip_prefix("OK ").and_then(|s| s.parse().ok()))
++}
++
+ /// Get speed factor from bridge64.
+ pub fn bridge64_get_speed() -> Option<f64> {
+     pipe_command(PIPE_64, "GETSPEED").and_then(|r| r.strip_prefix("OK ").and_then(|s| s.parse().ok()))
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -267,6 +267,32 @@
+     bridge_client::bridge64_get_speed()
+ }
+ 
++/// Hook-category mask (netdisk patch). No UI yet: callable from the
++/// frontend console / future preset panel; the PowerShell ramp tool in
++/// tools/ drives the same bridge commands directly.
++#[tauri::command(async)]
++async fn bridge_set_hook_mask(mask: u32) -> bool {
++    let ready = tauri::async_runtime::spawn_blocking(|| {
++        let x64 = bridge_state::wait_ready("x64", Duration::from_secs(5));
++        let x86 = bridge_state::wait_ready("x86", Duration::from_secs(5));
++        let arm64 = bridge_state::wait_ready("arm64", Duration::from_secs(5));
++        x64 || x86 || arm64
++    }).await.unwrap_or(false);
++    if !ready {
++        applog::warn("bridge", "set_hook_mask skipped: no bridge ready");
++        return false;
++    }
++    let a = bridge_client::bridge64_set_hook_mask(mask);
++    let b = bridge_client::bridge32_set_hook_mask(mask);
++    let c = bridge_client::bridgearm64_set_hook_mask(mask);
++    a || b || c
++}
++
++#[tauri::command(async)]
++async fn bridge_get_hook_mask() -> Option<u32> {
++    bridge_client::bridge64_get_hook_mask()
++}
++
+ #[tauri::command(async)]
+ async fn get_system_stats() -> system_stats::SystemStats {
+     system_stats::get_system_stats()
+@@ -407,6 +433,8 @@
+             bridgearm64_health,
+             bridge_set_speed,
+             bridge_get_speed,
++            bridge_set_hook_mask,
++            bridge_get_hook_mask,
+             get_system_stats,
+             bridge_inject,
+             bridge_enable,
+--- /dev/null
++++ b/.github/workflows/build-optimized.yml
+@@ -0,0 +1,122 @@
++name: Build OpenSpeedy-GPU (optimized)
++
++on:
++  workflow_dispatch:
++  push:
++    branches: [master, main]
++    paths:
++      - ".github/workflows/build-optimized.yml"
++      - "ci/**"
++      - "optimized/**"
++      - "src-bridge/**"
++      - "src-tauri/**"
++      - "src/**"
++      - "tools/**"
++      - "presets/**"
++      - "package.json"
++      - "package-lock.json"
++      - "index.html"
++      - "vite.config.ts"
++      - "tsconfig.json"
++      - "tsconfig.node.json"
++
++permissions:
++  contents: read
++
++jobs:
++  build-windows:
++    runs-on: windows-latest
++    timeout-minutes: 60
++    steps:
++      - name: Checkout
++        uses: actions/checkout@v4
++
++      - name: Setup Node.js
++        uses: actions/setup-node@v4
++        with:
++          node-version: 20
++          cache: npm
++
++      - name: Setup Rust (stable + i686 target for bridge32)
++        uses: dtolnay/rust-toolchain@stable
++        with:
++          targets: i686-pc-windows-msvc
++
++      # windows-latest already provides MSVC (VS2022), CMake and WebView2.
++      - name: Show toolchain versions
++        shell: pwsh
++        run: |
++          node --version
++          npm --version
++          rustc --version
++          cargo --version
++          cmake --version
++
++      - name: Apply seqlock optimization patch
++        shell: pwsh
++        run: |
++          Copy-Item "optimized/src-bridge/speedpatch/seq_clock.h" "src-bridge/speedpatch/seq_clock.h" -Force
++          Copy-Item "ci/speedpatch.cpp" "src-bridge/speedpatch/speedpatch.cpp" -Force
++          # Netdisk patch 2026-12-29 files already live at their repo paths
++          # (netdisk_logic.h, speedpatch.h, bridge main.rs, bridge_client.rs,
++          # lib.rs); fail loudly if the patch was only partially applied.
++          foreach ($f in @("src-bridge/speedpatch/netdisk_logic.h",
++                           "tools/gpu_monitor_cli.cpp",
++                           "tools/真实速度监测.ps1",
++                           "presets/netdisk-presets.json")) {
++            if (-not (Test-Path $f)) { throw "netdisk patch file missing: $f" }
++          }
++          if (-not (Select-String -Path "src-bridge/speedpatch/speedpatch.h" -Pattern "SP_SetHookMask" -Quiet)) {
++            throw "speedpatch.h lacks SP_SetHookMask - netdisk patch not applied"
++          }
++          Write-Host "Patched files:"
++          Get-Item "src-bridge/speedpatch/seq_clock.h", "src-bridge/speedpatch/speedpatch.cpp" | Select-Object FullName, Length
++
++      - name: Run seq_clock unit test (MSVC)
++        shell: pwsh
++        run: |
++          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
++          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
++          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64"
++          cl /nologo /std:c++17 /O2 /EHsc /I optimized/src-bridge/speedpatch optimized/tests/seq_clock_test.cpp /Fe:seq_clock_test.exe
++          .\seq_clock_test.exe
++          cl /nologo /std:c++17 /O2 /EHsc /I src-bridge/speedpatch optimized/tests/netdisk_logic_test.cpp /Fe:netdisk_logic_test.exe
++          .\netdisk_logic_test.exe
++          # GPU monitor CLI: wires optimized gpu_monitor.h (PDH) into a
++          # standalone exe; read-only utilization, no download acceleration.
++          cl /nologo /std:c++17 /O2 /EHsc /I optimized/src-bridge/gpu-monitor tools/gpu_monitor_cli.cpp /Fe:gpu_monitor_cli.exe /link pdh.lib
++
++      - name: Install frontend dependencies
++        shell: pwsh
++        run: npm ci
++
++      # src-tauri/build.rs builds speedpatch32/64.dll (CMake, Win32+x64)
++      # and bridge32/64.exe (cargo x86_64 + i686), then copies them to
++      # src-tauri/binaries/ for Tauri resources.
++      - name: Build Tauri app (no installer bundle)
++        shell: pwsh
++        run: npm run tauri -- build --no-bundle
++
++      - name: Package portable zip
++        shell: pwsh
++        run: |
++          New-Item -ItemType Directory -Force dist-portable | Out-Null
++          Copy-Item "src-tauri/target/release/openspeedy.exe" "dist-portable/" -Force
++          Copy-Item "src-tauri/binaries/bridge32.exe" "dist-portable/" -Force
++          Copy-Item "src-tauri/binaries/bridge64.exe" "dist-portable/" -Force
++          Copy-Item "src-tauri/binaries/speedpatch32.dll" "dist-portable/" -Force
++          Copy-Item "src-tauri/binaries/speedpatch64.dll" "dist-portable/" -Force
++          Copy-Item "LICENSE" "dist-portable/" -Force
++          Copy-Item "gpu_monitor_cli.exe" "dist-portable/" -Force
++          New-Item -ItemType Directory -Force "dist-portable/tools" | Out-Null
++          Copy-Item "tools/*.ps1" "dist-portable/tools/" -Force
++          Copy-Item "presets/netdisk-presets.json" "dist-portable/tools/" -Force
++          Get-ChildItem dist-portable
++          Compress-Archive -Path "dist-portable/*" -DestinationPath "OpenSpeedy-GPU-portable.zip" -Force
++
++      - name: Upload artifact
++        uses: actions/upload-artifact@v4
++        with:
++          name: OpenSpeedy-GPU-portable
++          path: OpenSpeedy-GPU-portable.zip
++          if-no-files-found: error
+--- /dev/null
++++ b/src-bridge/speedpatch/netdisk_logic.h
+@@ -0,0 +1,88 @@
++// netdisk_logic.h — hook-selectivity + scaling rules for download clients
++// (Baidu Netdisk / Thunder style token-bucket pacing), OpenSpeedy-GPU
++// netdisk patch 2026-12-29.
++//
++// Why selectivity: the legacy DLL scales EVERY time API by the same factor.
++// For a download client that is a bad trade:
++//   * WaitFor* timeouts fire early in real time  -> spurious disconnects.
++//   * Wall clock (GetSystemTimeAsFileTime) races into the future ->
++//     TLS certificate / token expiry checks can fail, log & file times lie.
++//   * Monotonic clocks (QPC / GetTickCount) are shared between the local
++//     token-bucket refill, network timeouts AND the displayed speed, so
++//     scaling them cannot be separated from distorting stats/timeouts.
++//     That trade-off is inherent; the masks below let the user choose.
++//
++// Header-only, C++17, no Windows dependency: unit-testable anywhere
++// (optimized/tests/netdisk_logic_test.cpp). GPL-3.0, same as OpenSpeedy.
++#pragma once
++
++#include <cmath>
++#include <cstdint>
++
++namespace openspeedy {
++namespace netdisk {
++
++// Hook categories (bitmask shared via SP_SetHookMask).
++constexpr unsigned kHookSleep = 0x01u;  // Sleep / SleepEx
++constexpr unsigned kHookWait  = 0x02u;  // WaitForSingle/MultipleObjects(+Ex)
++constexpr unsigned kHookTimer = 0x04u;  // SetTimer / timeSetEvent / SetWaitableTimer(+Ex)
++constexpr unsigned kHookMono  = 0x08u;  // QPC / GetTickCount(64) / timeGetTime
++constexpr unsigned kHookWall  = 0x10u;  // GetSystemTime(Precise)AsFileTime
++constexpr unsigned kHookMsg   = 0x20u;  // GetMessageTime
++constexpr unsigned kHookAll   = 0x3Fu;  // legacy behaviour (default)
++
++// Recommended for download clients: pace sleeps/timers and the monotonic
++// clock a token bucket refills from, but leave wait timeouts, the wall
++// clock and message time at real speed.
++constexpr unsigned kMaskNetdisk   = kHookSleep | kHookTimer | kHookMono;  // 0x0D
++// Lowest disconnect risk: only shorten pacing sleeps/timers. All clocks
++// stay real, so displayed speed stays honest; a purely clock-refilled
++// token bucket will NOT be lifted by this mask.
++constexpr unsigned kMaskSleepOnly = kHookSleep | kHookTimer;              // 0x05
++// Only the monotonic clock races; sleeps/waits stay real.
++constexpr unsigned kMaskClockOnly = kHookMono;                            // 0x08
++
++// UI range is 0.001..1000 (SpeedPanel). Reject non-finite / non-positive
++// by returning the previous value; clamp the rest into range.
++inline double clamp_factor(double f, double previous) {
++    if (!std::isfinite(f) || f <= 0.0) return previous;
++    if (f < 0.001) return 0.001;
++    if (f > 1000.0) return 1000.0;
++    return f;
++}
++
++// Effective factor for one hook category. Disabled process or masked-out
++// category => exactly 1.0 (real time for that API).
++inline double effective_factor(bool enabled, unsigned mask, unsigned bit,
++                               double factor) {
++    if (!enabled || (mask & bit) == 0) return 1.0;
++    return (std::isfinite(factor) && factor > 0.0) ? factor : 1.0;
++}
++
++// Scale a millisecond duration (Sleep / Wait / timer period).
++// 0 (yield / poll) and INFINITE (0xFFFFFFFF) pass through untouched —
++// dividing INFINITE would turn "wait forever" into a finite wait.
++// Non-zero results floor at 1 ms: Sleep(1) at 10x must not become
++// Sleep(0), which busy-spins a core and can starve the network threads.
++inline uint32_t scaled_ms(uint32_t ms, double factor) {
++    if (ms == 0 || ms == 0xFFFFFFFFu) return ms;
++    if (!std::isfinite(factor) || factor <= 0.0) return ms;
++    double v = static_cast<double>(ms) / factor;
++    if (v < 1.0) return 1;
++    if (v > 4294967294.0) return 0xFFFFFFFEu;  // never wrap into INFINITE
++    return static_cast<uint32_t>(v);
++}
++
++// SetWaitableTimer due time, in 100 ns units: negative = relative,
++// positive = absolute FILETIME. Only relative due times may be scaled;
++// dividing an absolute wall-clock deadline (legacy behaviour) moves it
++// to a meaningless date.
++inline int64_t scaled_waitable_due(int64_t due, double factor) {
++    if (due >= 0) return due;
++    if (!std::isfinite(factor) || factor <= 0.0) return due;
++    int64_t v = static_cast<int64_t>(static_cast<double>(due) / factor);
++    return v == 0 ? -1 : v;  // keep it relative & in the future-ish
++}
++
++}  // namespace netdisk
++}  // namespace openspeedy
+--- /dev/null
++++ b/optimized/tests/netdisk_logic_test.cpp
+@@ -0,0 +1,62 @@
++// netdisk_logic_test.cpp — host-side unit test for netdisk_logic.h.
++// Build (any platform):  c++ -std=c++17 -I src-bridge/speedpatch
++//                          optimized/tests/netdisk_logic_test.cpp -o t && ./t
++// MSVC (CI): cl /std:c++17 /EHsc /I src-bridge\speedpatch
++//              optimized\tests\netdisk_logic_test.cpp
++#include "netdisk_logic.h"
++
++#include <cstdio>
++
++static int failures = 0;
++#define CHECK(cond)                                                     \
++    do {                                                                \
++        if (!(cond)) {                                                  \
++            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); \
++            ++failures;                                                 \
++        }                                                               \
++    } while (0)
++
++int main() {
++    using namespace openspeedy::netdisk;
++
++    // Mask presets: netdisk protects waits + wall clock + message time.
++    CHECK(kMaskNetdisk == 0x0Du);
++    CHECK((kMaskNetdisk & kHookWait) == 0);
++    CHECK((kMaskNetdisk & kHookWall) == 0);
++    CHECK((kMaskNetdisk & kHookMsg) == 0);
++    CHECK(kMaskSleepOnly == 0x05u);
++    CHECK(kMaskClockOnly == kHookMono);
++    CHECK(kHookAll == 0x3Fu);
++
++    // effective_factor: disabled or masked-out => real time.
++    CHECK(effective_factor(true, kMaskNetdisk, kHookSleep, 3.0) == 3.0);
++    CHECK(effective_factor(true, kMaskNetdisk, kHookWait, 3.0) == 1.0);
++    CHECK(effective_factor(false, kHookAll, kHookSleep, 3.0) == 1.0);
++    CHECK(effective_factor(true, kHookAll, kHookMono, -2.0) == 1.0);
++
++    // scaled_ms: 0 / INFINITE passthrough, 1 ms floor, no INFINITE wrap.
++    CHECK(scaled_ms(0, 10.0) == 0);
++    CHECK(scaled_ms(0xFFFFFFFFu, 10.0) == 0xFFFFFFFFu);
++    CHECK(scaled_ms(1, 10.0) == 1);      // not Sleep(0) busy-spin
++    CHECK(scaled_ms(100, 4.0) == 25);
++    CHECK(scaled_ms(100, 1.0) == 100);
++    CHECK(scaled_ms(100, 0.5) == 200);   // slow-down still works
++    CHECK(scaled_ms(0xFFFFFFFEu, 0.001) == 0xFFFFFFFEu);
++
++    // Waitable timer: relative scaled, absolute untouched.
++    CHECK(scaled_waitable_due(-10000000, 2.0) == -5000000);  // -1s -> -0.5s
++    CHECK(scaled_waitable_due(133500000000000000LL, 10.0) ==
++          133500000000000000LL);                              // absolute FILETIME
++    CHECK(scaled_waitable_due(-1, 1000.0) == -1);
++    CHECK(scaled_waitable_due(0, 10.0) == 0);
++
++    // Factor clamping matches the UI range; garbage keeps previous.
++    CHECK(clamp_factor(2.0, 1.0) == 2.0);
++    CHECK(clamp_factor(1e9, 1.0) == 1000.0);
++    CHECK(clamp_factor(1e-9, 1.0) == 0.001);
++    CHECK(clamp_factor(0.0, 2.5) == 2.5);
++    CHECK(clamp_factor(-3.0, 2.5) == 2.5);
++
++    if (failures == 0) std::printf("netdisk_logic_test: all checks passed\n");
++    return failures == 0 ? 0 : 1;
++}
+--- /dev/null
++++ b/presets/netdisk-presets.json
+@@ -0,0 +1 @@
++{"hookMasks":{"All":{"hex":"0x3F","mask":63,"note":"不推荐用于下载：WaitFor 超时提前触发、墙钟冲向未来可能导致证书/令牌校验失败","real":"无","scaled":"全部时间 API（旧版行为）"},"ClockOnly":{"hex":"0x08","mask":8,"note":"只让令牌桶回填变快，节奏睡眠不变","real":"Sleep/WaitFor*/定时器/墙钟","scaled":"QPC/GetTickCount(64)/timeGetTime"},"Netdisk":{"hex":"0x0D","mask":13,"note":"下载推荐档：保网络超时与证书/令牌墙钟，单调时钟仍被缩放，客户端显示速度与单调时钟类超时会失真（同源不可分）","real":"WaitFor* 超时、墙钟 FILETIME、GetMessageTime","scaled":"Sleep/SleepEx + SetTimer/timeSetEvent/SetWaitableTimer + QPC/GetTickCount(64)/timeGetTime"},"SleepOnly":{"hex":"0x05","mask":5,"note":"断连风险最低、显示速度诚实；若限速是按时钟回填的令牌桶，此档抬不动上限","real":"全部时钟 + WaitFor*","scaled":"Sleep/SleepEx + 定时器"}},"presets":[{"id":"Baidu","injectAdvice":"先只注入主进程 BaiduNetdisk.exe；无效再逐个试 Host 等子进程，不要一上来全注入。子进程清单随版本变化，先 -ListOnly 核对。","name":"百度网盘","processCandidates":["BaiduNetdisk.exe","BaiduNetdiskHost.exe","BaiduYunGuanjia.exe"],"processPattern":"BaiduNetdisk|BaiduYunGuanjia","tiers":[{"factorRange":[1.5,2.0],"mode":"SleepOnly","name":"保守"},{"factorRange":[2.0,3.0],"mode":"Netdisk","name":"均衡"},{"factorRange":[4.0,5.0],"mode":"Netdisk","name":"激进"},{"factorRange":[8.0,10.0],"mode":"Netdisk","name":"极限(不推荐)","note":"CPU 空转、断连、风控概率上升；服务端限速时纯浪费"}]},{"id":"Thunder","injectAdvice":"先只注入 Thunder.exe；无效再试 ThunderPlatform.exe。服务类进程可能无权限注入，失败就停，不要提权硬注。","name":"迅雷","processCandidates":["Thunder.exe","ThunderPlatform.exe","XLServicePlatform.exe"],"processPattern":"Thunder|XLServicePlatform","tiers":[{"factorRange":[1.5,2.0],"mode":"SleepOnly","name":"保守"},{"factorRange":[2.0,3.0],"mode":"Netdisk","name":"均衡"},{"factorRange":[4.0,5.0],"mode":"Netdisk","name":"激进"},{"factorRange":[8.0,10.0],"mode":"Netdisk","name":"极限(不推荐)","note":"同百度网盘极限档风险"}]}],"ramp":{"hardCapFactor":10.0,"holdSecondsPerStep":25,"rollbackRule":"开启 -Monitor 时每档采样进程 IO 读速率中位数；低于已见最佳中位数的 70% 则回退一档并停止升倍率。采样噪声大，仅作粗判，结论以真实速度监测长窗口为准。","startFactor":1.0,"stepMultiplier":1.25},"说明":"OpenSpeedy 网盘下载预设 2026-12-29。进程名为候选清单，随客户端版本变化，实机以任务管理器/脚本 -ListOnly 输出为准。倍率只是本地时间缩放：服务端限速时加多少倍都不会变快，真实速度以 tools/真实速度监测.ps1 的墙钟统计为准。"}
+\ No newline at end of file
+--- /dev/null
++++ b/tools/gpu_monitor_cli.cpp
+@@ -0,0 +1,29 @@
++// gpu_monitor_cli.cpp — wires the previously unwired PDH GPU monitor
++// (optimized/src-bridge/gpu-monitor/gpu_monitor.h) into a standalone
++// read-only utilization printer. This is visibility only: the GPU does
++// not and cannot accelerate download bandwidth or time-hook scaling
++// (scalar multiply-add; GPU round-trip is orders of magnitude slower).
++//
++// Build (MSVC): cl /std:c++17 /EHsc /I optimized\src-bridge\gpu-monitor
++//                 tools\gpu_monitor_cli.cpp /link pdh.lib
++// Usage: gpu_monitor_cli.exe [seconds]   (default: run until Ctrl+C)
++#include "gpu_monitor.h"
++
++#include <cstdio>
++#include <cstdlib>
++
++int main(int argc, char** argv) {
++    int seconds = argc > 1 ? std::atoi(argv[1]) : 0;
++    openspeedy::GpuMonitor monitor;
++    std::printf("GPU utilization (busiest engine type, PDH). Ctrl+C to stop.\n");
++    for (int i = 0; seconds == 0 || i < seconds; ++i) {
++        double pct = monitor.utilizationPercent();
++        if (pct < 0)
++            std::printf("[%3ds] GPU: n/a (priming or no GPU Engine counters)\n", i);
++        else
++            std::printf("[%3ds] GPU: %.1f%%\n", i, pct);
++        std::fflush(stdout);
++        Sleep(1000);
++    }
++    return 0;
++}
+--- /dev/null
++++ b/tools/网盘预设与渐进升倍率.ps1
+@@ -0,0 +1,209 @@
++<#
++.SYNOPSIS
++  百度网盘 / 迅雷预设 + 渐进升倍率（ramp），经 OpenSpeedy bridge 命名管道下发。
++.DESCRIPTION
++  前提：OpenSpeedy（GPU 优化版或网盘补丁版）已启动，bridge64/32 在跑。
++  本脚本只做：识别候选进程 -> （可选）经管道 INJECT/ENABLE ->
++  设置 Hook 掩码 -> 从 1.0x 按 x1.25 逐档升到目标倍率，每档停留观察。
++  一步跳到高倍率容易触发客户端超时/断连/风控，渐进升并可回退。
++  Hook 掩码需要网盘补丁版 DLL（SETHOOKMASK 命令）；旧版 bridge 会回
++  ERROR，本脚本会明确警告并继续只升倍率（此时全部时间 API 被缩放，
++  断连风险更高，建议目标倍率不超过 2）。
++  倍率与掩码在 DLL 共享段里是全局的（同位数全部注入进程共用），
++  不是每个进程一份。改掩码不会把已冲快的虚拟时钟倒回去，
++  换档位模式后建议重启下载客户端。
++  服务端限速时升倍率不会变快；真实速度用 真实速度监测.ps1 核对。
++.EXAMPLE
++  .\网盘预设与渐进升倍率.ps1 -Preset Baidu -ListOnly
++.EXAMPLE
++  .\网盘预设与渐进升倍率.ps1 -Preset Baidu -TargetFactor 3 -Mode Netdisk -Inject -Monitor
++.EXAMPLE
++  .\网盘预设与渐进升倍率.ps1 -Restore
++.NOTES
++  Windows PowerShell 5.1 / PowerShell 7。未在实机验证（2026-12-29 交付）。
++  进程候选名随客户端版本变化，以 -ListOnly 实机输出为准。
++#>
++[CmdletBinding()]
++param(
++    [ValidateSet("Baidu", "Thunder", "Custom")]
++    [string]$Preset = "Baidu",
++    [string]$ProcessPattern = "",                 # Custom 时必填（正则）
++    [double]$TargetFactor = 3.0,
++    [ValidateSet("Netdisk", "SleepOnly", "ClockOnly", "All")]
++    [string]$Mode = "Netdisk",
++    [int]$StepHoldSec = 25,
++    [ValidateSet(64, 32)]
++    [int]$Arch = 64,                              # 目标进程位数（当前百度/迅雷主进程一般 64，待实机核对）
++    [switch]$Inject,                              # 经管道注入匹配到的第一个进程
++    [int]$Pid = 0,                                # 指定 PID 时优先于自动匹配
++    [switch]$Monitor,                             # 每档采样 IO 读速率，明显变差自动回退一档
++    [switch]$ListOnly,
++    [switch]$Restore                              # 倍率回 1.0 + 掩码回 All(63)
++)
++
++$ErrorActionPreference = "Continue"
++$HardCap = 10.0
++$Masks = @{ Netdisk = 13; SleepOnly = 5; ClockOnly = 8; All = 63 }
++$Presets = @{
++    Baidu   = @{ Name = "百度网盘"; Pattern = "BaiduNetdisk|BaiduYunGuanjia"
++                 Candidates = "BaiduNetdisk.exe（主，先注这个）, BaiduNetdiskHost.exe, BaiduYunGuanjia.exe（旧版）" }
++    Thunder = @{ Name = "迅雷"; Pattern = "Thunder|XLServicePlatform"
++                 Candidates = "Thunder.exe（主，先注这个）, ThunderPlatform.exe, XLServicePlatform.exe（服务，可能无权限）" }
++    Custom  = @{ Name = "自定义"; Pattern = $ProcessPattern; Candidates = $ProcessPattern }
++}
++
++function Send-Bridge {
++    param([string]$PipeName, [string]$Command)
++    $client = $null
++    try {
++        $client = New-Object System.IO.Pipes.NamedPipeClientStream(
++            ".", $PipeName, [System.IO.Pipes.PipeDirection]::InOut)
++        $client.Connect(2000)
++        $writer = New-Object System.IO.StreamWriter($client)
++        $reader = New-Object System.IO.StreamReader($client)
++        $writer.AutoFlush = $true
++        $writer.WriteLine($Command)
++        $resp = $reader.ReadLine()
++        return $resp
++    } catch {
++        return $null
++    } finally {
++        if ($client) { $client.Dispose() }
++    }
++}
++
++function Send-ToBridges {
++    # 倍率/掩码两个 bridge 都发（32/64 DLL 共享段互相独立）；注入只发目标位数。
++    param([string]$Command, [switch]$TargetArchOnly)
++    $pipes = @("OpenSpeedyBridge64", "OpenSpeedyBridge32")
++    if ($TargetArchOnly) { $pipes = @("OpenSpeedyBridge$Arch") }
++    $results = @{}
++    foreach ($p in $pipes) { $results[$p] = Send-Bridge -PipeName $p -Command $Command }
++    return $results
++}
++
++function Show-Results {
++    param([hashtable]$Results, [string]$What)
++    $anyOk = $false
++    foreach ($p in $Results.Keys) {
++        $r = $Results[$p]
++        if ($null -eq $r) { Write-Host "  $p : 无响应（bridge 未运行？先启动 OpenSpeedy）" }
++        else {
++            Write-Host "  $p : $r"
++            if ($r -like "OK*") { $anyOk = $true }
++        }
++    }
++    if (-not $anyOk) { Write-Warning "$What 未被任何 bridge 接受。" }
++    return $anyOk
++}
++
++function Get-IoReadMedian {
++    param([string]$NameLike)
++    $vals = @()
++    for ($i = 0; $i -lt 3; $i++) {
++        try {
++            $samples = (Get-Counter "\Process(*)\IO Read Bytes/sec" -ErrorAction Stop).CounterSamples
++            $sum = 0.0
++            foreach ($s in $samples) {
++                $base = $s.InstanceName -replace "#\d+$", ""
++                if ($base -like $NameLike) { $sum += [double]$s.CookedValue }
++            }
++            $vals += $sum
++        } catch { }
++        if ($i -lt 2) { Start-Sleep -Seconds 1 }
++    }
++    if ($vals.Count -eq 0) { return $null }
++    $sorted = $vals | Sort-Object
++    return $sorted[[int][Math]::Floor($sorted.Count / 2)]
++}
++
++# ---- Restore ----
++if ($Restore) {
++    Write-Host "恢复：倍率 1.0 + Hook 掩码 All(63)"
++    Show-Results (Send-ToBridges "SETSPEED 1") "SETSPEED 1" | Out-Null
++    Show-Results (Send-ToBridges "SETHOOKMASK 63") "SETHOOKMASK 63" | Out-Null
++    Write-Host "注意：已冲快的虚拟时钟不会倒退，彻底恢复请重启下载客户端。"
++    return
++}
++
++$presetInfo = $Presets[$Preset]
++if ($Preset -eq "Custom" -and -not $ProcessPattern) {
++    Write-Error "Custom 预设必须给 -ProcessPattern（正则，如 'BaiduNetdisk'）。"
++    return
++}
++if ($TargetFactor -gt $HardCap) {
++    Write-Warning "目标倍率 $TargetFactor 超过硬上限 $HardCap，已钳制。高倍率断连/CPU 空转/风控风险高，服务端限速时无收益。"
++    $TargetFactor = $HardCap
++}
++if ($TargetFactor -lt 1.0) { Write-Error "TargetFactor 必须 >= 1.0。"; return }
++
++Write-Host "预设：$($presetInfo.Name)  候选进程：$($presetInfo.Candidates)"
++$matched = @(Get-Process -ErrorAction SilentlyContinue |
++             Where-Object { $_.ProcessName -match $presetInfo.Pattern })
++if ($matched.Count -eq 0) {
++    Write-Warning "未找到匹配进程（$($presetInfo.Pattern)）。先启动下载客户端，或用任务管理器核对实际进程名后改 -ProcessPattern。"
++} else {
++    $matched | Select-Object Id, ProcessName,
++        @{N = "内存MB"; E = { [Math]::Round($_.WorkingSet64 / 1MB) } } |
++        Format-Table -AutoSize | Out-String | Write-Host
++}
++if ($ListOnly) { return }
++
++# ---- 可选注入 ----
++if ($Inject) {
++    $targetPid = $Pid
++    if ($targetPid -eq 0 -and $matched.Count -gt 0) { $targetPid = $matched[0].Id }
++    if ($targetPid -eq 0) { Write-Error "没有可注入的 PID。"; return }
++    Write-Host "注入 PID $targetPid（bridge$Arch）..."
++    $ok = Show-Results (Send-ToBridges "INJECT $targetPid" -TargetArchOnly) "INJECT"
++    if ($ok) { Show-Results (Send-ToBridges "ENABLE $targetPid" -TargetArchOnly) "ENABLE" | Out-Null }
++    else { Write-Warning "注入失败：核对进程位数（-Arch）、权限（是否需管理员）、OpenSpeedy 是否已启动。"; return }
++}
++
++# ---- Hook 掩码 ----
++$mask = $Masks[$Mode]
++Write-Host "设置 Hook 掩码：$Mode = $mask"
++$maskOk = Show-Results (Send-ToBridges "SETHOOKMASK $mask") "SETHOOKMASK"
++if (-not $maskOk) {
++    Write-Warning "掩码未生效（旧版 DLL/bridge 无 SETHOOKMASK）：将按旧版全部时间 API 缩放运行，WaitFor 超时与墙钟都会被扭曲。建议目标倍率不超过 2，或先云编译网盘补丁版。"
++}
++
++# ---- 渐进升倍率 ----
++$steps = @()
++$f = 1.0
++while ($f -lt $TargetFactor) {
++    $f = [Math]::Min($TargetFactor, [Math]::Round($f * 1.25, 3))
++    $steps += $f
++}
++Write-Host "渐进升倍率：1.0 -> $($steps -join ' -> ')，每档停留 ${StepHoldSec}s"
++Write-Host "推荐区间参考：保守 1.5-2x SleepOnly / 均衡 2-3x Netdisk / 激进 4-5x Netdisk。"
++
++$monitorName = $null
++if ($Monitor -and $matched.Count -gt 0) { $monitorName = $matched[0].ProcessName }
++$bestMedian = $null
++$prevFactor = 1.0
++
++foreach ($step in $steps) {
++    Write-Host ("[{0}] 倍率 -> {1}x，观察 {2}s ..." -f (Get-Date -Format "HH:mm:ss"), $step, $StepHoldSec)
++    $ok = Show-Results (Send-ToBridges "SETSPEED $step") "SETSPEED $step"
++    if (-not $ok) { Write-Error "SETSPEED 失败，停止升倍率。"; return }
++    Start-Sleep -Seconds $StepHoldSec
++
++    if ($monitorName) {
++        $median = Get-IoReadMedian -NameLike $monitorName
++        if ($null -ne $median) {
++            $mib = $median / 1048576.0
++            Write-Host ("  进程 IO 读中位数 {0:N2} MiB/s（含文件+网络近似）" -f $mib)
++            if ($null -ne $bestMedian -and $bestMedian -gt 0 -and $median -lt 0.7 * $bestMedian) {
++                Write-Warning "速率明显变差（< 最佳的 70%），回退到 ${prevFactor}x 并停止。可能是断连重试或服务端限速，结论以真实速度监测长窗口为准。"
++                Show-Results (Send-ToBridges "SETSPEED $prevFactor") "SETSPEED $prevFactor" | Out-Null
++                return
++            }
++            if ($null -eq $bestMedian -or $median -gt $bestMedian) { $bestMedian = $median }
++        }
++    }
++    $prevFactor = $step
++}
++
++Write-Host "已升到 ${TargetFactor}x（模式 $Mode）。保持运行中；恢复执行：.\网盘预设与渐进升倍率.ps1 -Restore"
++Write-Host "请用 真实速度监测.ps1 核对真实 MiB/s，不要只看客户端显示速度。"
+--- /dev/null
++++ b/tools/真实速度监测.ps1
+@@ -0,0 +1,169 @@
++<#
++.SYNOPSIS
++  进程外真实速度监测（墙钟统计，不受 OpenSpeedy 时间缩放影响）。
++.DESCRIPTION
++  在目标进程之外，用 PDH 性能计数器 + 网卡累计字节 + 下载目录文件增长，
++  按真实墙钟算 MB/s。客户端界面显示的速度在单调时钟被缩放时会失真，
++  以本脚本为准。
++  口径说明（重要）：
++   - 进程 IO 读/写 Bytes/sec 包含文件、网络、设备全部 IO，不是纯网络流量；
++     下载时 IO 读近似入站、IO 写近似落盘，但含校验/缓存读写，只作近似。
++   - 网卡收/发是整机总量（含其他程序），是判断真实带宽的硬指标。
++   - -WatchPath 文件增长是最接近"已下载字节"的口径（仅顶层文件，
++     预分配空间的客户端会一开始就占满，增长法失效，看网卡口径）。
++   - GPU 利用率走 PDH "\GPU Engine(*)\Utilization Percentage"，
++     按引擎类型求和取最忙一类（同任务管理器口径）。GPU 不加速下载，
++     这里只看占用。
++.EXAMPLE
++  .\真实速度监测.ps1 -ProcessName BaiduNetdisk -WatchPath D:\下载 -IncludeGpu
++.EXAMPLE
++  .\真实速度监测.ps1 -ProcessName Thunder -IntervalSec 5 -CsvPath speed.csv
++.NOTES
++  Windows PowerShell 5.1 / PowerShell 7 均可。未在实机验证（2026-12-29 交付）。
++  第一行采样可能为 0（速率计数器需预热），看第二行起。
++#>
++[CmdletBinding()]
++param(
++    [string]$ProcessName = "BaiduNetdisk",   # 进程名（不含 .exe），支持通配符
++    [int]$IntervalSec = 2,
++    [int]$DurationSec = 0,                   # 0 = 一直跑，Ctrl+C 停
++    [string]$WatchPath = "",                 # 下载目录（顶层文件增长）
++    [string]$NicName = "*",                  # 网卡名通配符
++    [switch]$IncludeGpu,
++    [string]$CsvPath = ""
++)
++
++$ErrorActionPreference = "Continue"
++$MiB = 1048576.0
++
++function Get-ProcessIo {
++    # 一次 Get-Counter 取全部 Process 实例，按实例名对齐 PID 与 IO 速率。
++    $paths = @(
++        "\Process(*)\ID Process",
++        "\Process(*)\IO Read Bytes/sec",
++        "\Process(*)\IO Write Bytes/sec"
++    )
++    try { $samples = (Get-Counter -Counter $paths -ErrorAction Stop).CounterSamples }
++    catch { return @() }
++    $byInst = @{}
++    foreach ($s in $samples) {
++        if (-not $byInst.ContainsKey($s.InstanceName)) {
++            $byInst[$s.InstanceName] = @{ Pid = 0; Read = 0.0; Write = 0.0 }
++        }
++        if ($s.Path -like "*\ID Process")            { $byInst[$s.InstanceName].Pid   = [int]$s.CookedValue }
++        elseif ($s.Path -like "*\IO Read Bytes/sec")  { $byInst[$s.InstanceName].Read  = [double]$s.CookedValue }
++        elseif ($s.Path -like "*\IO Write Bytes/sec") { $byInst[$s.InstanceName].Write = [double]$s.CookedValue }
++    }
++    $rows = @()
++    foreach ($inst in $byInst.Keys) {
++        # 实例名形如 baidunetdisk 或 baidunetdisk#1，去掉 #n 后缀再匹配
++        $base = $inst -replace "#\d+$", ""
++        if ($base -like $ProcessName) {
++            $rows += [pscustomobject]@{
++                Instance = $inst; Pid = $byInst[$inst].Pid
++                ReadBps = $byInst[$inst].Read; WriteBps = $byInst[$inst].Write
++            }
++        }
++    }
++    return $rows
++}
++
++function Get-NicTotals {
++    try {
++        $stats = Get-NetAdapterStatistics -Name $NicName -ErrorAction Stop
++        $rx = ($stats | Measure-Object -Property ReceivedBytes -Sum).Sum
++        $tx = ($stats | Measure-Object -Property SentBytes -Sum).Sum
++        return @{ Rx = [double]$rx; Tx = [double]$tx }
++    } catch { return $null }
++}
++
++function Get-WatchBytes {
++    if (-not $WatchPath -or -not (Test-Path -LiteralPath $WatchPath)) { return $null }
++    $sum = (Get-ChildItem -LiteralPath $WatchPath -File -ErrorAction SilentlyContinue |
++            Measure-Object -Property Length -Sum).Sum
++    if ($null -eq $sum) { return 0.0 }
++    return [double]$sum
++}
++
++function Get-GpuPercent {
++    try {
++        $samples = (Get-Counter "\GPU Engine(*)\Utilization Percentage" -ErrorAction Stop).CounterSamples
++    } catch { return $null }
++    $byType = @{}
++    foreach ($s in $samples) {
++        if ($s.InstanceName -match "engtype_([A-Za-z0-9]+)") {
++            $t = $Matches[1]
++            if (-not $byType.ContainsKey($t)) { $byType[$t] = 0.0 }
++            $byType[$t] += [double]$s.CookedValue
++        }
++    }
++    if ($byType.Count -eq 0) { return $null }
++    $max = ($byType.Values | Measure-Object -Maximum).Maximum
++    if ($max -gt 100) { $max = 100 }
++    return [double]$max
++}
++
++Write-Host "真实速度监测：进程=$ProcessName 间隔=${IntervalSec}s（Ctrl+C 停；首行可能为 0）"
++Write-Host "口径：进程IO含文件+网络近似值；网卡为整机总量；文件增长仅顶层文件。"
++$header = "时间,进程IO读MiB/s,进程IO写MiB/s,网卡收MiB/s,网卡发MiB/s,文件增长MiB/s,GPU%"
++if ($CsvPath) { $header | Out-File -FilePath $CsvPath -Encoding utf8 }
++
++$sw = [System.Diagnostics.Stopwatch]::StartNew()
++$prevNic = Get-NicTotals
++$prevWatch = Get-WatchBytes
++$prevT = $sw.Elapsed.TotalSeconds
++$readWindow = New-Object System.Collections.Generic.List[double]
++
++while ($true) {
++    Start-Sleep -Seconds $IntervalSec
++    $nowT = $sw.Elapsed.TotalSeconds
++    $dt = $nowT - $prevT
++    if ($dt -le 0) { $dt = $IntervalSec }
++
++    $io = Get-ProcessIo
++    $ioRead = 0.0; $ioWrite = 0.0
++    foreach ($r in $io) { $ioRead += $r.ReadBps; $ioWrite += $r.WriteBps }
++    $ioReadMiB = $ioRead / $MiB; $ioWriteMiB = $ioWrite / $MiB
++    $readWindow.Add($ioReadMiB)
++    if ($readWindow.Count -gt 10) { $readWindow.RemoveAt(0) }
++    $avgRead = ($readWindow | Measure-Object -Average).Average
++
++    $nic = Get-NicTotals
++    $nicRxMiB = $null; $nicTxMiB = $null
++    if ($nic -and $prevNic) {
++        $nicRxMiB = [Math]::Max(0, $nic.Rx - $prevNic.Rx) / $dt / $MiB
++        $nicTxMiB = [Math]::Max(0, $nic.Tx - $prevNic.Tx) / $dt / $MiB
++    }
++    $prevNic = $nic
++
++    $watch = Get-WatchBytes
++    $watchMiB = $null
++    if ($null -ne $watch -and $null -ne $prevWatch) {
++        $watchMiB = [Math]::Max(0, $watch - $prevWatch) / $dt / $MiB
++    }
++    $prevWatch = $watch
++    $prevT = $nowT
++
++    $gpu = $null
++    if ($IncludeGpu) { $gpu = Get-GpuPercent }
++
++    $ts = Get-Date -Format "HH:mm:ss"
++    $line = "{0}  进程IO 读 {1,7:N2} 写 {2,7:N2} MiB/s (读10窗均 {3:N2})" -f $ts, $ioReadMiB, $ioWriteMiB, $avgRead
++    if ($null -ne $nicRxMiB) { $line += "  网卡 收 {0,7:N2} 发 {1,6:N2}" -f $nicRxMiB, $nicTxMiB }
++    if ($null -ne $watchMiB) { $line += "  文件增长 {0,7:N2}" -f $watchMiB }
++    if ($null -ne $gpu)      { $line += "  GPU {0:N0}%" -f $gpu }
++    if ($io.Count -eq 0)     { $line += "  [未找到进程 $ProcessName]" }
++    Write-Host $line
++
++    if ($CsvPath) {
++        "{0},{1:N3},{2:N3},{3},{4},{5},{6}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"),
++            $ioReadMiB, $ioWriteMiB,
++            $(if ($null -ne $nicRxMiB) { "{0:N3}" -f $nicRxMiB } else { "" }),
++            $(if ($null -ne $nicTxMiB) { "{0:N3}" -f $nicTxMiB } else { "" }),
++            $(if ($null -ne $watchMiB) { "{0:N3}" -f $watchMiB } else { "" }),
++            $(if ($null -ne $gpu) { "{0:N1}" -f $gpu } else { "" }) |
++            Out-File -FilePath $CsvPath -Append -Encoding utf8
++    }
++
++    if ($DurationSec -gt 0 -and $sw.Elapsed.TotalSeconds -ge $DurationSec) { break }
++}
