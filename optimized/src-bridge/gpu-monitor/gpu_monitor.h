@@ -26,6 +26,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <pdh.h>
+#include <pdhmsg.h>  // PDH_CSTATUS_* / PDH_MORE_DATA status constants
 #include <map>
 #include <string>
 #include <vector>
